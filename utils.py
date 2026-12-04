@@ -1,4 +1,3 @@
-"""通用工具：随机性、进度显示、EMA、早停、EWC、损失与序列化。"""
 from __future__ import annotations
 
 import json
@@ -17,14 +16,11 @@ from torch.nn.utils import clip_grad_norm_
 try:
     from tqdm.auto import tqdm
     _HAS_TQDM = True
-except Exception:  # pragma: no cover - 无 tqdm 时自动降级
+except Exception:
     _HAS_TQDM = False
     tqdm = None
 
 
-# ---------------------------------------------------------------------------
-# 基础
-# ---------------------------------------------------------------------------
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -45,7 +41,6 @@ def get_device(name: str = "auto") -> torch.device:
 
 def progress(iterable: Iterable, desc: str = "", total: Optional[int] = None,
              enable: bool = True, **kwargs) -> Iterable:
-    """统一进度条接口；tqdm 缺失时降级为 ASCII 进度条，保证任何环境均有执行过程显示。"""
     if not enable:
         return iterable
     if _HAS_TQDM:
@@ -58,7 +53,7 @@ def ascii_bar(iterable: Iterable, desc: str = "", total: Optional[int] = None,
               width: int = 30) -> Iterable:
     if total is None:
         try:
-            total = len(iterable)  # type: ignore[arg-type]
+            total = len(iterable)
         except TypeError:
             total = 0
     t0 = time.time()
@@ -91,9 +86,6 @@ def load_json(path: str) -> Any:
         return json.load(fh)
 
 
-# ---------------------------------------------------------------------------
-# 训练辅助
-# ---------------------------------------------------------------------------
 class AverageMeter:
     def __init__(self, name: str = ""):
         self.name = name
@@ -116,8 +108,6 @@ class AverageMeter:
 
 
 class EMAScale:
-    """式(15) 中 σμ / σν 的指数移动平均，初值为首个 batch 的批次标准差。"""
-
     def __init__(self, decay: float = 0.99):
         self.decay = decay
         self.value: Optional[float] = None
@@ -158,7 +148,6 @@ class EarlyStopping:
 
 
 def gaussian_nll(mu: torch.Tensor, var: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """高斯负对数似然，var 必须为正（Readout 用 softplus 保证）。"""
     var = var.clamp_min(1e-6)
     return 0.5 * (torch.log(var) + (target - mu) ** 2 / var).mean()
 
@@ -178,12 +167,8 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-# ---------------------------------------------------------------------------
-# EWC：式(16) 弹性权重巩固
-# ---------------------------------------------------------------------------
 def fisher_from_closure(loss_closure: Callable[[], torch.Tensor],
                         parameters: Sequence[nn.Parameter]) -> Dict[str, torch.Tensor]:
-    """用验证批次上的梯度平方估计 Fisher 对角元。"""
     fisher: Dict[str, torch.Tensor] = {}
     for name, p in named_trainable(parameters):
         if p.grad is not None:

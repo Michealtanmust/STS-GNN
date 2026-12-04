@@ -1,10 +1,3 @@
-"""STS-GNN 模型：MDAA 感知编码器 + 连续 ODE 推断 + 图强化学习策略。
-
-对应论文第 3 章：
-  3.2  式(2)-(9)  动态边权 / 多维注意力聚合 / 状态依赖门控
-  3.3  式(10)-(12) 神经 ODE 连续参数化与到达率读出
-  3.4  式(13)    上层图强化学习带宽配额
-"""
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
@@ -17,18 +10,7 @@ from torch.distributions import Categorical
 from config import Config
 
 
-# ---------------------------------------------------------------------------
-# MDAA：感知层
-# ---------------------------------------------------------------------------
 class MDAAEncoder(nn.Module):
-    """Multi-Dimensional Attentive Aggregation，式(4)-(9)。
-
-    空间路径：Q-K 内积注意力 + 动态边权 log 偏置，沿物理邻域传播；
-    时间路径：对历史隐状态做 gamma^tau 指数衰减加权，强化近期突发；
-    业务路径：业务嵌入内积亲和力，仅在确定性候选集 C(u)（|C|<=N_C）内 softmax；
-    门控融合：alpha(u)=softmax(W_g ReLU(U_g h))，逐节点状态自适应。
-    """
-
     def __init__(self, cfg: Config, num_service_types: int = 16):
         super().__init__()
         self.cfg = cfg
@@ -62,7 +44,6 @@ class MDAAEncoder(nn.Module):
         self.skip_proj = nn.ModuleList(
             [nn.Linear(cfg.HIDDEN, cfg.HIDDEN, bias=False) for _ in range(cfg.NUM_LAYERS)]
         )
-        # 式(8) 门控网络：两层全连接
         self.U_g = nn.Linear(cfg.HIDDEN, cfg.HIDDEN)
         self.W_g = nn.Linear(cfg.HIDDEN, 3)
         self.norm = nn.LayerNorm(cfg.HIDDEN)
@@ -73,13 +54,11 @@ class MDAAEncoder(nn.Module):
 
     def _spatial(self, h: torch.Tensor, edge_index: torch.Tensor,
                  edge_weight_t: torch.Tensor, layer: int, num_nodes: int) -> torch.Tensor:
-        """式(4)-(5)：按目标节点归一化邻居注意力，显式注入动态边权 w_uv(t)。"""
         src, dst = edge_index[0], edge_index[1]
         q = self.q_proj[layer](h)[dst]
         k = self.k_proj[layer](h)[src]
         v = self.v_proj[layer](h)[src]
         score = (q * k).sum(-1) / (self.cfg.D_K ** 0.5)
-        # exp(-beta*d/dbar) 直接作为注意力 log 偏置：拥塞链路被稳定降权但不断连
         score = score + torch.log(edge_weight_t.clamp_min(1e-4))
         score_max = torch.full((num_nodes,), -1e9, device=h.device, dtype=h.dtype)
         score_max.scatter_reduce_(0, dst, score, "amax", include_self=True)
@@ -90,18 +69,15 @@ class MDAAEncoder(nn.Module):
         return out
 
     def _temporal(self, h_seq: torch.Tensor) -> torch.Tensor:
-        """式(6)：A_tem = sum gamma^tau * h(t-tau)，权重归一化避免尺度塌缩。"""
-        w = self.gamma_pow.to(h_seq.device, dtype=h_seq.dtype)  # [T_h]
+        w = self.gamma_pow.to(h_seq.device, dtype=h_seq.dtype)
         w = w / w.sum().clamp_min(1e-8)
-        # h_seq[t] 为 t-T_h+1+idx，最新时刻在最后一行
         return (h_seq * w[:, None, None]).sum(0)
 
     def _semantic(self, h: torch.Tensor, service: torch.Tensor,
                   cand_idx: torch.Tensor, cand_mask: torch.Tensor,
                   layer: int) -> torch.Tensor:
-        """式(7)：业务语义亲和力，softmax 限制在候选集 C(u) 内，复杂度 O(|V| N_C d)。"""
-        emb = self.service_emb(service)  # (BN, d_ser)
-        cand_emb = emb[cand_idx]        # (BN, N_C, d_ser)
+        emb = self.service_emb(service)
+        cand_emb = emb[cand_idx]
         s = (emb.unsqueeze(1) * cand_emb).sum(-1) / (self.cfg.D_SER ** 0.5)
         s = s.masked_fill(cand_mask < 0.5, -1e9)
         alpha = F.softmax(s, dim=-1) * cand_mask
@@ -114,7 +90,7 @@ class MDAAEncoder(nn.Module):
         x_tem = batch["x_tem"]
         x_ser = batch["x_ser"]
         edge_index = batch["edge_index"]
-        edge_weight = batch["edge_weight"]          # (B, T_h, 2E)
+        edge_weight = batch["edge_weight"]
         cand_idx = batch["candidate_index"]
         cand_mask = batch["candidate_mask"]
 
@@ -128,12 +104,12 @@ class MDAAEncoder(nn.Module):
         cm = cand_mask.reshape(BN, -1)
 
         h0 = F.elu(self.input_proj(torch.cat([xs, self.service_emb(xe)], dim=-1)))
-        seq = x_tem.reshape(BN, T).T.unsqueeze(-1)   # (T, BN, 1)
+        seq = x_tem.reshape(BN, T).T.unsqueeze(-1)
         gru_h0 = F.elu(self.gru_init(h0)).unsqueeze(0)
-        tem_out, _ = self.gru(seq, gru_h0)  # (T, BN, d_tem)
+        tem_out, _ = self.gru(seq, gru_h0)
         h_seq = self.hist_norm(self.hist_proj(torch.cat([tem_out, h0.unsqueeze(0).expand(T, -1, -1)], -1)))
 
-        current_ew = edge_weight[:, -1, :].reshape(-1)  # (B*2E,) 对应最新时隙
+        current_ew = edge_weight[:, -1, :].reshape(-1)
         gate_logs = []
         for k in range(self.cfg.NUM_LAYERS):
             hk_seq = self.layer_proj[k](h_seq)
@@ -141,7 +117,7 @@ class MDAAEncoder(nn.Module):
             a_spa = self._spatial(h_cur, edge_index, current_ew, k, BN)
             a_tem = self._temporal(hk_seq)
             a_ser = self._semantic(h_cur, xe, ci, cm, k)
-            gate = F.softmax(self.W_g(F.relu(self.U_g(h_cur))), dim=-1)  # 式(8)
+            gate = F.softmax(self.W_g(F.relu(self.U_g(h_cur))), dim=-1)
             mixed = gate[:, 0:1] * a_spa + gate[:, 1:2] * a_tem + gate[:, 2:3] * a_ser
             h_next = F.elu(self.update_proj[k](self.dropout(mixed)) + self.skip_proj[k](h_cur))
             h_seq = torch.cat([h_seq[1:], h_next.unsqueeze(0)], dim=0)
@@ -152,12 +128,7 @@ class MDAAEncoder(nn.Module):
         return h_t, stats
 
 
-# ---------------------------------------------------------------------------
-# 推断层：连续参数化 + 神经 ODE
-# ---------------------------------------------------------------------------
 class SpectralMLP(nn.Module):
-    """三层 MLP + Tanh，逐层谱归一化 => Lipschitz 常数有上界（式(10) 稳定性约束）。"""
-
     def __init__(self, in_dim: int, hidden: int, out_dim: int, spectral: bool = True):
         super().__init__()
         layers: List[nn.Module] = []
@@ -176,8 +147,6 @@ class SpectralMLP(nn.Module):
 
 
 class ContinuousDynamics(nn.Module):
-    """Phi(H, W_c(tau); Theta_Phi) 与 RK4 自适应步长求解（式(10)-(12)）。"""
-
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
@@ -195,21 +164,19 @@ class ContinuousDynamics(nn.Module):
 
     def _build_context(self, edge_weight: torch.Tensor, edge_index: torch.Tensor,
                        num_nodes: int) -> torch.Tensor:
-        """逐边三次样条时间插值 W_c(tau)，并聚合为每个节点的连续上下文。"""
-        if edge_weight.dim() == 3:  # (T_h, B, 2E) -> (T_h, B*2E)
+        if edge_weight.dim() == 3:
             edge_weight = edge_weight.reshape(edge_weight.shape[0], -1)
         T, E = edge_weight.shape
-        feats = F.elu(self.edge_ctx(edge_weight.unsqueeze(-1)))  # (T, E, ctx)
+        feats = F.elu(self.edge_ctx(edge_weight.unsqueeze(-1)))
         ctx = torch.zeros(T, num_nodes, self.ctx_dim, device=feats.device, dtype=feats.dtype)
         dst = edge_index[1]
         for t in range(T):
             ctx[t] = ctx[t].index_add_(0, dst, feats[t])
-        # bicubic 沿时间维插值到预测窗口的全部 RK 子步
         total = self.cfg.PRED_HORIZON * self.cfg.ODE_SUBSTEPS
-        inp = ctx.permute(1, 2, 0).unsqueeze(2)         # (BN, ctx, 1, T)
+        inp = ctx.permute(1, 2, 0).unsqueeze(2)
         interp = F.interpolate(inp, size=(total + 1, 1),
                                mode="bicubic", align_corners=False)
-        return interp.squeeze(-1).permute(2, 0, 1)      # (total+1, BN, ctx)
+        return interp.squeeze(-1).permute(2, 0, 1)
 
     def forward(self, h_t: torch.Tensor, edge_weight: torch.Tensor,
                 edge_index: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -217,7 +184,7 @@ class ContinuousDynamics(nn.Module):
         BN = B * N
         H = h_t.reshape(BN, D)
         ctx = self._build_context(edge_weight, edge_index, BN)
-        dt = (self.cfg.SLOT_US / 1000.0) / self.cfg.ODE_SUBSTEPS  # ms
+        dt = (self.cfg.SLOT_US / 1000.0) / self.cfg.ODE_SUBSTEPS
         sub = self.cfg.ODE_SUBSTEPS
         mus, vars_ = [], []
 
@@ -241,13 +208,7 @@ class ContinuousDynamics(nn.Module):
         return mu, var, H.reshape(B, N, D)
 
 
-# ---------------------------------------------------------------------------
-# 决策层：上层图强化学习（式(13)）
-# ---------------------------------------------------------------------------
 class BandwidthPolicy(nn.Module):
-    """状态=图读出向量；动作=每个节点各队列的连续带宽比例（softmax 归一）；
-    价值函数用于 PPO 优势估计；熵正则促进探索。"""
-
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
@@ -276,7 +237,6 @@ class BandwidthPolicy(nn.Module):
         entropy = dist.entropy().reshape(B, N)
 
         probs = dist.probs.reshape(B, N, self.cfg.NUM_QUEUE_TYPES)
-        # 采样动作以 0.3 权重注入配额，形成可控探索且保持 sum_q b_q = 1
         onehot = F.one_hot(action, self.cfg.NUM_QUEUE_TYPES).float().reshape(B, N, self.cfg.NUM_QUEUE_TYPES)
         b = 0.7 * probs + 0.3 * onehot
 
@@ -299,8 +259,6 @@ class BandwidthPolicy(nn.Module):
 
 
 class STSGNN(nn.Module):
-    """完整前向：感知 -> 推断 -> 上层策略。下层 MILP 在 environment.py 中按式(14)求解。"""
-
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg

@@ -1,12 +1,3 @@
-"""STS-GNN 主入口（论文第 3 章算法的完整可执行实现）。
-
-用法：
-  python main.py                         # 一键：生成demo数据 -> 训练 -> MILP评估 -> 在线自适应
-  python main.py --mode generate-data    # 仅生成 data/raw 数据
-  python main.py --mode train --epochs 20
-  python main.py --mode eval --resume outputs/checkpoints/best.pt
-  python main.py --mode run              # 在线自适应 + 输出 GCL 配置
-"""
 from __future__ import annotations
 
 import argparse
@@ -30,17 +21,17 @@ def ensure_data(cfg: Config) -> None:
     files = glob.glob(os.path.join(cfg.DATA_DIR, "**", "*.json"), recursive=True)
     csv = glob.glob(os.path.join(cfg.DATA_DIR, "**", "topology.csv"), recursive=True)
     if not files and not csv:
-        log("[1/5] data/ 为空，自动生成演示数据集（可替换为现场遥测）")
+        log("[1/5] data/ is empty; generating demo dataset automatically (replace with field telemetry)")
         generate(cfg)
     else:
-        log(f"[1/5] 使用已有数据：{len(files)} 个 JSON / {len(csv)} 个 CSV 目录")
+        log(f"[1/5] using existing data: {len(files)} JSON / {len(csv)} CSV dirs")
 
 
 def build_trainer(cfg: Config, resume: str = "") -> Trainer:
     train, val, test = build_samples(cfg)
     device = get_device(cfg.DEVICE)
     model = STSGNN(cfg).to(device)
-    log(f"[2/5] 模型构建完成：{count_parameters(model):,} 参数，device={device}")
+    log(f"[2/5] model built: {count_parameters(model):,} parameters, device={device}")
     trainer = Trainer(cfg, model, train, val, test, device)
     if resume:
         trainer.load_checkpoint(resume)
@@ -51,7 +42,7 @@ def build_trainer(cfg: Config, resume: str = "") -> Trainer:
 
 def evaluate_and_report(trainer: Trainer, tag: str) -> Dict[str, float]:
     cfg = trainer.cfg
-    log(f"[4/5] {tag}（下层启用 HiGHS MILP 精确求解）")
+    log(f"[4/5] {tag} (lower layer uses HiGHS MILP exact solve)")
     metrics = trainer.evaluate(trainer.test_set, use_milp=True,
                                max_batches=max(1, min(6, len(trainer.test_set) // cfg.BATCH_SIZE + 1)))
     log("  " + " | ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
@@ -59,7 +50,6 @@ def evaluate_and_report(trainer: Trainer, tag: str) -> Dict[str, float]:
 
 
 def run_inference(trainer: Trainer) -> None:
-    """输出一个超周期的 GCL 配置，验证门控偏移可下发。"""
     cfg = trainer.cfg
     trainer.model.eval()
     raw = make_loader(trainer.test_set, 1, shuffle=False)[0]
@@ -80,8 +70,8 @@ def run_inference(trainer: Trainer) -> None:
         "gcl": gcl[:12],
     }
     save_json(os.path.join(cfg.LOG_DIR, "gcl_preview.json"), report)
-    log(f"[5/5] 推理完成：MILP 状态={sol.status}，下发 {len(gcl)} 条 GCL，"
-        f"C_max={sol.cmax_us:.1f} μs -> outputs/logs/gcl_preview.json")
+    log(f"[5/5] inference done: MILP status={sol.status}, issued {len(gcl)} GCL entries, "
+        f"C_max={sol.cmax_us:.1f} us -> outputs/logs/gcl_preview.json")
 
 
 def main() -> None:
@@ -89,7 +79,7 @@ def main() -> None:
     args = parser.parse_args()
     cfg = config_from_args(args)
     set_seed(cfg.SEED)
-    log(f"STS-GNN 启动，mode={args.mode}，seed={cfg.SEED}，data={cfg.DATA_DIR}")
+    log(f"STS-GNN started, mode={args.mode}, seed={cfg.SEED}, data={cfg.DATA_DIR}")
 
     if args.mode == "generate-data":
         generate(cfg)
@@ -102,20 +92,19 @@ def main() -> None:
         trainer.fit()
         return
     if args.mode == "eval":
-        evaluate_and_report(trainer, "测试集评估")
+        evaluate_and_report(trainer, "test set evaluation")
         return
     if args.mode == "run":
         online = trainer.online_adapt()
-        evaluate_and_report(trainer, "在线自适应后测试集评估")
+        evaluate_and_report(trainer, "test set evaluation after online adaptation")
         run_inference(trainer)
         return
 
-    # all：完整流水线
     t0 = time.time()
     trainer.fit()
-    before = evaluate_and_report(trainer, "在线自适应前")
+    before = evaluate_and_report(trainer, "before online adaptation")
     trainer.online_adapt()
-    after = evaluate_and_report(trainer, "在线自适应后")
+    after = evaluate_and_report(trainer, "after online adaptation")
     run_inference(trainer)
     summary = {
         "config": cfg.to_dict(),
@@ -125,7 +114,7 @@ def main() -> None:
         "ckpt": os.path.join(cfg.CKPT_DIR, "best.pt"),
     }
     save_json(os.path.join(cfg.LOG_DIR, "summary.json"), summary)
-    log(f"全部完成，总用时 {summary['total_seconds']:.1f}s；结果见 outputs/logs/summary.json")
+    log(f"All done, total time {summary['total_seconds']:.1f}s; see outputs/logs/summary.json")
 
 
 if __name__ == "__main__":

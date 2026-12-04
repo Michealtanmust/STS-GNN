@@ -1,8 +1,3 @@
-"""训练 / 评估 / 在线自适应。
-
-式(15) L_tot = λ1·L_pred/σμ + λ2·L_policy/σν（交替梯度：策略3步、编码器1步）
-式(16) L_online = L_tot + λ_ewc/2·Σ F_i (θ_i - θ_i*)^2（冻结编码器，每超周期10步）
-"""
 from __future__ import annotations
 
 import json
@@ -47,7 +42,6 @@ class Trainer:
         self.history: List[Dict[str, float]] = []
         self.best_state: Optional[Dict[str, Any]] = None
 
-    # ------------------------------------------------------------------
     def _forward(self, raw_batch: List[Dict[str, Any]], use_milp: bool = False) -> Dict[str, Any]:
         batch = collate_batch(raw_batch)
         batch = {k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in batch.items()}
@@ -59,13 +53,12 @@ class Trainer:
         pred_loss = gaussian_nll(out["mu"], out["var"], batch["y_mu"])
         rmse = torch.sqrt(((out["mu"] - batch["y_mu"]) ** 2).mean())
 
-        # 奖励为超周期级，按节点广播以匹配逐节点动作的 log_prob
         advantage = (reward - out["value"].detach()).unsqueeze(-1)
         old_logp = out["log_prob"].detach()
         value_loss = F.mse_loss(out["value"], reward.detach())
         entropy = out["entropy"].mean()
         policy_loss = None
-        for _ in range(2):  # PPO 两轮裁剪更新，old_logp 固定
+        for _ in range(2):
             ratio = torch.exp(out["log_prob"] - old_logp)
             surr = torch.min(ratio * advantage,
                              torch.clamp(ratio, 1 - self.cfg.PPO_CLIP, 1 + self.cfg.PPO_CLIP) * advantage)
@@ -110,7 +103,6 @@ class Trainer:
         clip_grads(self.model.encoder_parameters(), self.cfg.GRAD_CLIP)
         self.enc_opt.step()
 
-    # ------------------------------------------------------------------
     def train_one_epoch(self, epoch: int) -> Dict[str, float]:
         self.model.train()
         batches = make_loader(self.train_set, self.cfg.BATCH_SIZE, shuffle=True)
@@ -121,7 +113,6 @@ class Trainer:
                             total=len(batches), enable=self.cfg.SHOW_PROGRESS)
         for raw in iterator:
             is_policy = (self.global_step % cyc) < self.cfg.ALT_POLICY_STEPS
-            # 必须先锁定参数再前向，否则计算图不会包含待更新分支的梯度路径
             set_grads(self.model.encoder_parameters(), not is_policy)
             set_grads(self.model.policy_parameters(), is_policy)
             fwd = self._forward(raw)
@@ -141,7 +132,6 @@ class Trainer:
         set_grads(self.model.parameters(), True)
         return {"pred": m_pred.avg, "policy": m_pol.avg, "reward": m_rew.avg, "rmse": m_rmse.avg}
 
-    # ------------------------------------------------------------------
     @torch.no_grad()
     def evaluate(self, dataset: TSNDataset, use_milp: bool = False,
                  max_batches: Optional[int] = None) -> Dict[str, float]:
@@ -151,7 +141,7 @@ class Trainer:
             batches = batches[:max_batches]
         meters = {k: AverageMeter(k) for k in
                   ["nll", "rmse", "reward", "thr", "viol", "delay", "jitter", "util", "success"]}
-        iterator = progress(batches, desc="[eval] 验证/测试", total=len(batches),
+        iterator = progress(batches, desc="[eval] validation/test", total=len(batches),
                             enable=self.cfg.SHOW_PROGRESS)
         for raw in iterator:
             fwd = self._forward(raw, use_milp=use_milp)
@@ -164,11 +154,10 @@ class Trainer:
                 meters[key].update(float(env[src].mean().item()), len(raw))
         return {k: m.avg for k, m in meters.items()}
 
-    # ------------------------------------------------------------------
     def fit(self) -> Dict[str, Any]:
         stopper = EarlyStopping(self.cfg.PATIENCE)
-        log(f"训练开始：epochs={self.cfg.EPOCHS}, batch={self.cfg.BATCH_SIZE}, "
-            f"λ1={self.cfg.LAMBDA1}, λ2={self.cfg.LAMBDA2}, device={self.device}")
+        log(f"Training starts: epochs={self.cfg.EPOCHS}, batch={self.cfg.BATCH_SIZE}, "
+            f"lambda1={self.cfg.LAMBDA1}, lambda2={self.cfg.LAMBDA2}, device={self.device}")
         t0 = time.time()
         for epoch in range(1, self.cfg.EPOCHS + 1):
             tr = self.train_one_epoch(epoch)
@@ -190,19 +179,17 @@ class Trainer:
                 f"rmse {tr['rmse']:.4f} | val_nll {va['nll']:.4f} val_viol {va['viol']:.4f} "
                 f"thr {va['thr']:.3f} reward {va['reward']:.3f} | {'*' if improved else ' '}")
             if stopper.should_stop:
-                log(f"早停触发：验证分数连续 {self.cfg.PATIENCE} 个 epoch 未改善")
+                log(f"Early stopping triggered: validation score did not improve for {self.cfg.PATIENCE} epochs")
                 break
         if self.best_state:
             self.model.load_state_dict(self.best_state["model"])
             self.sig_mu.load_state_dict(self.best_state["sig_mu"])
             self.sig_nu.load_state_dict(self.best_state["sig_nu"])
         save_json(os.path.join(self.cfg.LOG_DIR, "history.json"), self.history)
-        log(f"训练完成，用时 {time.time() - t0:.1f}s")
+        log(f"Training finished, time {time.time() - t0:.1f}s")
         return {"history": self.history, "best_score": stopper.best}
 
-    # ------------------------------------------------------------------
     def online_adapt(self, dataset: Optional[TSNDataset] = None) -> Dict[str, float]:
-        """式(16)：每超周期 10 步，冻结编码器，EWC 防灾难性遗忘。"""
         data = dataset if dataset is not None else self.train_set
         params = self.model.policy_parameters()
         set_grads(self.model.encoder_parameters(), False)
@@ -217,14 +204,14 @@ class Trainer:
 
         fisher = fisher_from_closure(closure, params)
         star = clone_params(params)
-        log(f"EWC 初始化：Fisher 对角元中位数 {np.median([float(v.median()) for v in fisher.values()]):.3e}")
+        log(f"EWC initialization: median Fisher diagonal {np.median([float(v.median()) for v in fisher.values()]):.3e}")
 
         online_batches = make_loader(data, self.cfg.ONLINE_BATCH, shuffle=True)
         if not online_batches:
             return {}
         meters = AverageMeter("online_loss")
         idx = 0
-        hp_iter = progress(range(self.cfg.T_MAX), desc="[online] 超周期自适应",
+        hp_iter = progress(range(self.cfg.T_MAX), desc="[online] hyperperiod adaptation",
                            total=self.cfg.T_MAX, enable=self.cfg.SHOW_PROGRESS)
         for _ in hp_iter:
             for _ in range(self.cfg.ONLINE_STEPS):
@@ -240,11 +227,10 @@ class Trainer:
                 self.pol_opt.step()
                 meters.update(float(loss.item()), len(raw))
         set_grads(self.model.parameters(), True)
-        log(f"在线自适应完成：{self.cfg.T_MAX} 个超周期 × {self.cfg.ONLINE_STEPS} 步，"
-            f"平均损失 {meters.avg:.4f}")
+        log(f"Online adaptation finished: {self.cfg.T_MAX} hyperperiods x {self.cfg.ONLINE_STEPS} steps, "
+            f"average loss {meters.avg:.4f}")
         return {"online_loss": meters.avg}
 
-    # ------------------------------------------------------------------
     def save_checkpoint(self, path: str, epoch: int = 0, score: float = float("inf")) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         torch.save({
@@ -262,4 +248,4 @@ class Trainer:
             self.sig_mu.load_state_dict(ckpt["sig_mu"])
         if "sig_nu" in ckpt:
             self.sig_nu.load_state_dict(ckpt["sig_nu"])
-        log(f"已加载 checkpoint: {path} (epoch={ckpt.get('epoch', '?')})")
+        log(f"Loaded checkpoint: {path} (epoch={ckpt.get('epoch', '?')})")
